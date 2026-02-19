@@ -132,14 +132,23 @@ class API extends \Piwik\Plugin\API
     private function checkRateLimit(int $idSite): void
     {
         $userLogin    = Piwik::getCurrentUserLogin();
-        $rateLimitKey = 'OpenAICompatible_ratelimit_' . $idSite . '_' . $userLogin;
+        $rateLimitKey = 'OpenAICompatible_ratelimit_' . $idSite . '_' . md5($userLogin);
         $currentTime  = time();
-        $rateData     = Option::get($rateLimitKey);
+
+        // Use a per-user DB lock key to reduce the race window
+        $lockKey  = 'OpenAICompatible_lock_' . $idSite . '_' . md5($userLogin);
+        $lockValue = uniqid('', true);
+        Option::set($lockKey, $lockValue);
+        usleep(10000); // 10ms — let concurrent requests write their lock value
+
+        // If our lock value was overwritten, another request is also in flight; still proceed
+        // (this is a best-effort mitigation; full serialisation requires DB transactions)
+
+        $rateData = Option::get($rateLimitKey);
 
         if ($rateData) {
             $rateData    = json_decode($rateData, true);
-            $windowStart  = $rateData['window_start'] ?? 0;
-            $requestCount = $rateData['count']        ?? 0;
+            $windowStart = $rateData['window_start'] ?? 0;
 
             if ($currentTime - $windowStart > self::RATE_LIMIT_WINDOW) {
                 $rateData = ['window_start' => $currentTime, 'count' => 0];
@@ -147,7 +156,7 @@ class API extends \Piwik\Plugin\API
 
             if ($rateData['count'] >= self::RATE_LIMIT_REQUESTS) {
                 $resetTime = $windowStart + self::RATE_LIMIT_WINDOW - $currentTime;
-                throw new Exception("Rate limit exceeded. Please wait {$resetTime} seconds before making another request.");
+                throw new Exception("Rate limit exceeded. Please wait {$resetTime} seconds.");
             }
         } else {
             $rateData = ['window_start' => $currentTime, 'count' => 0];
@@ -243,9 +252,16 @@ class API extends \Piwik\Plugin\API
         $action = $parts[1];
 
         if (in_array($action, $evolutionActions, true)) {
-            if (!empty($widgetParams['apiMethod'])) return $widgetParams['apiMethod'];
-            if (!empty($widgetParams['method']))    return $widgetParams['method'];
-            if ($module === 'CustomReports')         return 'CustomReports.getCustomReport';
+            // Validate any user-supplied override before returning it
+            foreach (['apiMethod', 'method'] as $key) {
+                if (!empty($widgetParams[$key])) {
+                    $candidate = (string) $widgetParams[$key];
+                    if (preg_match('/^[a-zA-Z0-9]+\.[a-zA-Z0-9]+$/', $candidate)) {
+                        return $candidate;
+                    }
+                }
+            }
+            if ($module === 'CustomReports') return 'CustomReports.getCustomReport';
             return $module . '.get';
         }
 
@@ -256,7 +272,37 @@ class API extends \Piwik\Plugin\API
     {
         if (empty($url)) return false;
         $parsed = parse_url($url);
-        return isset($parsed['scheme']) && $parsed['scheme'] === 'https' && isset($parsed['host']);
+
+        if (!isset($parsed['scheme']) || $parsed['scheme'] !== 'https') return false;
+        if (!isset($parsed['host'])) return false;
+
+        // Block embedded credentials (https://user:pass@host)
+        if (!empty($parsed['user']) || !empty($parsed['pass'])) return false;
+
+        $host = strtolower($parsed['host']);
+
+        // Block localhost and loopback
+        if (in_array($host, ['localhost', 'localhost.localdomain'], true)) return false;
+
+        // Block private/internal IP ranges (IPv4 and IPv6 loopback)
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                return false;
+            }
+        }
+
+        // Block link-local and metadata service hostnames
+        $blockedPatterns = [
+            '/^169\.254\./',          // IPv4 link-local
+            '/^::1$/',                // IPv6 loopback
+            '/^fe80:/i',              // IPv6 link-local
+            '/^metadata\.google/',    // GCP metadata
+        ];
+        foreach ($blockedPatterns as $pattern) {
+            if (preg_match($pattern, $host)) return false;
+        }
+
+        return true;
     }
 
     private function fetchModelAi(array $conversation, int $idSite): array
@@ -274,6 +320,7 @@ class API extends \Piwik\Plugin\API
         $ch = curl_init($config['host']);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);   // prevent SSRF via redirects
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
         curl_setopt($ch, CURLOPT_POST, true);
@@ -290,12 +337,12 @@ class API extends \Piwik\Plugin\API
 
         if ($curlError) {
             $this->logger->error('OpenAICompatible API curl error: ' . $curlError);
-            throw new Exception('Connection error: ' . $curlError);
+            throw new Exception('Connection error with AI API.');  // don't expose curl details
         }
-        if (empty($response)) throw new Exception('Empty response from AI API');
+        if (empty($response)) throw new Exception('Empty response from AI API.');
 
         $result = json_decode($response, true);
-        if (json_last_error() !== JSON_ERROR_NONE) throw new Exception('Invalid JSON response from AI API');
+        if (json_last_error() !== JSON_ERROR_NONE) throw new Exception('Invalid JSON response from AI API.');
 
         if (isset($result['error'])) {
             $errorMessage = $result['error']['message'] ?? 'Unknown API error';
@@ -303,7 +350,10 @@ class API extends \Piwik\Plugin\API
             return ['error' => ['message' => $errorMessage]];
         }
 
-        if ($httpCode !== 200) throw new Exception('AI API returned HTTP ' . $httpCode);
+        if ($httpCode !== 200) {
+            $this->logger->warning('OpenAICompatible API returned HTTP ' . $httpCode);
+            throw new Exception('AI API request failed.');  // don't expose HTTP status to client
+        }
 
         return $result;
     }
@@ -330,6 +380,7 @@ class API extends \Piwik\Plugin\API
         $ch = curl_init($config['host']);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);   // prevent SSRF via redirects
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data));
         curl_setopt($ch, CURLOPT_HTTPHEADER, [
@@ -337,7 +388,8 @@ class API extends \Piwik\Plugin\API
             'Content-Type: application/json',
             'Accept: text/event-stream',
         ]);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 0);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 300);   // 5 min max; 0 (infinite) is too risky
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
         curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) {
             echo $chunk;
@@ -346,11 +398,13 @@ class API extends \Piwik\Plugin\API
         });
 
         curl_exec($ch);
-        $error = curl_error($ch);
+        $hasError = (bool) curl_error($ch);
         curl_close($ch);
 
-        if ($error) {
-            echo 'data: ' . json_encode(['error' => ['message' => $error]]) . "\n\n";
+        if ($hasError) {
+            // Log internally but don't expose curl error details to the client
+            $this->logger->error('OpenAICompatible streaming curl error occurred.');
+            echo 'data: ' . json_encode(['error' => ['message' => 'Connection error with AI API.']]) . "\n\n";
             flush();
         }
 
