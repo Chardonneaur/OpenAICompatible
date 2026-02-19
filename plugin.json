@@ -1,0 +1,34 @@
+{
+    "name": "OpenAICompatible",
+    "description": "AI chat assistant and report insights for Matomo, supporting OpenAI, Qwen (Tongyi), DeepSeek, and any OpenAI-compatible API.",
+    "version": "1.0.0",
+    "theme": false,
+    "require": {
+        "matomo": ">=5.0.0,<6.0.0-b1"
+    },
+    "authors": [
+        {
+            "name": "Openmost",
+            "email": "ronan@openmost.io",
+            "homepage": "https://openmost.io"
+        }
+    ],
+    "support": {
+        "email": "ronan@openmost.io",
+        "issues": "https://github.com/Chardonneaur/OpenAICompatible/issues",
+        "source": "https://github.com/Chardonneaur/OpenAICompatible"
+    },
+    "homepage": "https://openmost.io",
+    "license": "GPL v3+",
+    "keywords": [
+        "ai",
+        "chat",
+        "assistant",
+        "openai",
+        "qwen",
+        "deepseek",
+        "insights",
+        "openai-compatible"
+    ],
+    "category": "integration"
+}

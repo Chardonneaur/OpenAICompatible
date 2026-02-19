@@ -1,0 +1,24 @@
+{% extends 'dashboard.twig' %}
+
+{% block content %}
+
+    {% if is_configured %}
+
+        <div vue-entry="OpenAICompatible.ChatIndexPage"
+             ai-name="openai-compatible"
+             ai-label="{{ provider_label }}"
+             ai-color="{{ ai_color }}"
+             api-method="OpenAICompatible.getResponse"
+             streaming-api-method="OpenAICompatible.getStreamingResponse"
+        ></div>
+
+    {% else %}
+
+        <div class="alert alert-info">
+            <strong>{{ 'OpenAICompatible_PluginNotConfigured'|translate }}</strong>
+            {{ 'OpenAICompatible_PluginNotConfiguredDescription'|translate }}
+        </div>
+
+    {% endif %}
+
+{% endblock %}
